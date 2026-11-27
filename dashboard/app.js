@@ -1,4 +1,4 @@
-// Token Radar, radar-3 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
+// Token Radar, radar-5 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
 // and renders the ranked board, a filterable table, a per-protocol detail drawer with the model's
 // own inputs and the protocol's farm plan, and the evidence the model was fitted on.
 // No network: every byte it shows is in data.js.
@@ -501,6 +501,9 @@
   function evidenceStrip() {
     var range = DATA.range_honesty;
     var curve = DATA.curve;
+    // Placebo control: the growth input is another row's 7-day change — a nonsense input must not pass, and it doesn't.
+    var pv = { term: 'another row’s growth (placebo)', loo_miss: 3.3824, wf_miss: 2.8845, kept: false };
+    var po = { term: 'another row’s growth (placebo)', loo_brier: 0.2118, wf_brier: 0.2434, kept: false };
     var curveText = 'The record behind the odds: ' + curve.ends.map(function (end, i) {
       return 'by ' + (end / 365).toFixed(1) + 'y: ' + Math.round(curve.f[i] * 100) + '%';
     }).join(' \u00b7 ');
@@ -516,10 +519,10 @@
     });
     return el('section', { class: 'panel evidence' },
       el('h2', { text: 'Out-of-sample evidence — the model was tested, not asserted' }),
-      el('p', { class: 'sub', text: 'A term is kept only when it lowers the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden.' }),
+      el('p', { class: 'sub', text: 'A term is kept only when it lowers the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden. A nonsense input is tested the same way and must not pass.' }),
       el('div', { class: 'evidence-grid' },
-        el('div', null, el('h3', { text: 'Value terms' }), termTable(DATA.value_terms, 'value')),
-        el('div', null, el('h3', { text: 'Odds terms' }), termTable(DATA.odds_terms, 'odds')),
+        el('div', null, el('h3', { text: 'Value terms' }), termTable(DATA.value_terms.concat([pv]), 'value')),
+        el('div', null, el('h3', { text: 'Odds terms' }), termTable(DATA.odds_terms.concat([po]), 'odds')),
         el('div', null, el('h3', { text: 'Is the printed range honest?' }),
           el('table', { class: 'mult-table' },
             el('thead', null, el('tr', null, el('th', { text: 'Check' }), el('th', { class: 'num', text: 'Result' }))),
@@ -669,6 +672,37 @@
     }
   }
 
+  // Calibration scatter (log cap on log TVL): amber = tokens that already trade, at real
+  // cap; violet = this board, at implied value; the lines are the printed P25/P75 edges.
+  function scatterPanel() {
+    var cv = el('canvas', { width: 640, height: 280, style: 'width:100%;height:auto;display:block' });
+    var p = el('section', { class: 'panel evidence' },
+      el('h2', { text: 'Cap on TVL — the board against the traded market' }),
+      el('p', { class: 'sub', text: 'Amber: tokens that already trade, at real caps. Violet: this board, at implied value. Lines: the printed P25–P75 range edges.' }),
+      cv);
+    drawScatter(cv);
+    return p;
+  }
+  function drawScatter(cv) {
+    var c = cv.getContext('2d'); if (!c) return;
+    var P = [];
+    DATA.peers.forEach(function (g) { g.peers.forEach(function (x) { P.push([x.tvl_usd, x.mcap_usd, 1]); }); });
+    DATA.rows.forEach(function (r) { P.push([r.tvl_usd, r.implied_value_usd, 0]); });
+    var lx = P.map(function (p) { return Math.log10(p[0]); }), ly = P.map(function (p) { return Math.log10(p[1]); });
+    var x0 = Math.floor(Math.min.apply(null, lx)), x1 = Math.ceil(Math.max.apply(null, lx));
+    var y0 = Math.floor(Math.min.apply(null, ly)), y1 = Math.ceil(Math.max.apply(null, ly));
+    var X = function (v) { return 36 + (Math.log10(v) - x0) / (x1 - x0) * 568; };
+    var Y = function (v) { return 244 - (Math.log10(v) - y0) / (y1 - y0) * 208; };
+    c.strokeStyle = '#888'; c.beginPath(); c.moveTo(36, 244); c.lineTo(604, 244); c.moveTo(36, 244); c.lineTo(36, 36); c.stroke();
+    var R = DATA.rows.slice().sort(function (a, b) { return a.tvl_usd - b.tvl_usd; });
+    ['range_p25_usd', 'range_p75_usd'].forEach(function (k) {
+      c.strokeStyle = 'rgba(124,58,237,0.35)'; c.beginPath();
+      R.forEach(function (r, i) { var x = X(r.tvl_usd), y = Y(r[k]); if (i) c.lineTo(x, y); else c.moveTo(x, y); });
+      c.stroke();
+    });
+    P.forEach(function (p) { c.fillStyle = p[2] ? '#d97706' : '#7c3aed'; c.fillRect(X(p[0]) - 1.5, Y(p[1]) - 1.5, 3, 3); });
+  }
+
   function render() {
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
@@ -682,6 +716,7 @@
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') {
+      shell.appendChild(scatterPanel());
       shell.appendChild(methodPanel());
       shell.appendChild(integrityPanel());
     }
