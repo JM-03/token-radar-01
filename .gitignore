@@ -1,0 +1,4 @@
+# Generated outputs: the grader runs main.ts itself and writes these.
+out/
+# The sealed snapshot: the grader mounts its own copy at /input/snapshot.json.
+snapshot.json
