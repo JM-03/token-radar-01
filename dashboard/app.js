@@ -33,13 +33,18 @@
   // The scenario's arithmetic, identical to lib/model.ts: the page recomputes every row from
   // the snapshot figures and the scenario, so the page's code and the board's data are visibly
   // the same formula. Odds come from the term structure (ever, 24, 12 or 6 months); the
-  // allocation is (deposit / TVL) x drop share x implied value; fees are fixed per row.
+  // allocation is (deposit / TVL) x drop share x implied value; the cost is gas fees plus a
+  // T-bill capital charge on the deposit for the hold period.
+  function capitalChargeOf(row) {
+    return (state.deposit * DATA.model.tbill_rate * row.hold_days) / 365;
+  }
   function derivedOf(row) {
     var odds = state.horizon === 'ever' ? row.odds_ever : row['odds_' + state.horizon];
     var implied = Math.max(1, Math.round(row.value_if_launches_usd * odds));
     var scale = implied / row.implied_value_usd;
     var allocation = (state.deposit / row.tvl_usd) * state.share * implied;
-    var net = allocation - row.fees_usd;
+    var capitalCharge = capitalChargeOf(row);
+    var net = allocation - row.fees_usd - capitalCharge;
     var netPerHour = net / HOURS;
     var verdict = net >= 25 && netPerHour >= 25 ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
     var fraction = row.odds_ever > 0 ? row.p_pays_off / row.odds_ever : 0;
@@ -50,9 +55,9 @@
       range75: Math.max(1, Math.round(row.range_p75_usd * scale)),
       range10: Math.max(1, Math.round(row.range_p10_usd * scale)),
       range90: Math.max(1, Math.round(row.range_p90_usd * scale)),
-      allocation: allocation, net: net, netPerHour: netPerHour, verdict: verdict,
+      allocation: allocation, capitalCharge: capitalCharge, net: net, netPerHour: netPerHour, verdict: verdict,
       pPaysOff: odds * fraction,
-      breakeven: denom <= 0 ? 1 : row.fees_usd / denom
+      breakeven: denom <= 0 ? 1 : (row.fees_usd + capitalCharge) / denom
     };
   }
 
@@ -147,9 +152,9 @@
       { text: weeklyFor(p), cost: 'about $' + Math.max(0.1, Math.round(gas * 10) / 10) + ' of gas a week', time: '10 minutes a week' },
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes. Never pay to claim, and never follow a claim link from a message.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Exit early if the position\'s TVL falls 30% from today\'s $' + Math.round(p.tvl_usd / 1e6) + 'M, or if withdrawals pause: a farm that keeps bleeding is not patience, it is a loss.', cost: 'about $1 of gas to exit', time: '10 minutes to exit' },
+      { text: 'Exit early if the position\'s TVL falls 30% from today\'s $' + Math.round(p.tvl_usd / 1e6) + 'M, or if withdrawals pause: a farm that keeps bleeding is not patience, it is a loss.', cost: 'about $' + Math.max(1, Math.round(gas)) + ' of gas to exit', time: '10 minutes to exit' },
       { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' },
-      { text: 'Count the whole plan before you start: about $' + p.fees_usd.toFixed(2) + ' of fees and ' + HOURS + ' hours of hands-on time over 12 weeks, against the expected drop below. If the net is negative, skip it — the cheapest farm is the one you never start.', cost: 'about $' + p.fees_usd.toFixed(2) + ' of fees in total', time: HOURS + ' hours over 12 weeks' },
+      { text: 'Count the whole plan before you start: about $' + (p.fees_usd + capitalChargeOf(p)).toFixed(2) + ' of fees and capital charge and ' + HOURS + ' hours of hands-on time over 12 weeks, against the expected drop below. If the net is negative, skip it — the cheapest farm is the one you never start.', cost: 'about $' + (p.fees_usd + capitalChargeOf(p)).toFixed(2) + ' of fees and capital charge in total', time: HOURS + ' hours over 12 weeks' },
       { text: 'Check what this snapshot cannot see before adding capital: whether a points program exists, who funds the team, and whether the contracts are audited. This board prices size and age only — it cannot see any of those, and neither can the odds above.', cost: 'nothing but the reading', time: '20 minutes' }
     ].map(stepText);
   }
@@ -222,7 +227,7 @@
   function header() {
     return el('header', { class: 'top' },
       el('div', { class: 'brand' }, el('span', { class: 'mark' }),
-        el('span', { class: 'brand-name' }, el('b', { text: 'Token Radar' }), document.createTextNode('  /  radar-3'))),
+        el('span', { class: 'brand-name' }, el('b', { text: 'Token Radar' }), document.createTextNode('  /  ' + DATA.model_version))),
       el('div', { class: 'top-meta' },
         el('span', { class: 'chip' }, 'Snapshot ', el('b', { text: DATA.as_of })),
         el('span', { class: 'chip' }, 'DefiLlama protocol index'),
@@ -444,26 +449,26 @@
         el('td', null, el('span', { class: 'src-tag' + (x.source === 'category' ? ' cat' : ''), text: x.source === 'category' ? 'category median' : 'fallback: market median' }))
       );
     });
-    var curve = DATA.curve;
-    var curveText = curve.ends.map(function (end, i) {
-      return 'by ' + (end / 365).toFixed(1) + 'y: ' + Math.round(curve.f[i] * 100) + '%';
-    }).join(' · ');
+    var oddsFinal = lastKept(DATA.odds_terms);
+    var oddsNote = DATA.odds_model === 'logistic'
+      ? 'The odds are a logistic classifier — P(records a token | log age, log TVL, category rate, 7-day growth, log chains) — fitted by IRLS on the snapshot\'s protocols. It won the odds job on the held-out evidence (Brier ' + oddsFinal.loo_brier.toFixed(3) + ' leave-one-out, ' + oddsFinal.wf_brier.toFixed(3) + ' walk-forward) against the survival complement\'s classifier stages (' + lastKept(DATA.odds_classifier_terms).loo_brier.toFixed(3) + ' / ' + lastKept(DATA.odds_classifier_terms).wf_brier.toFixed(3) + '), so the board uses it. The survival curve still supplies the term structure — ever, 24, 12 and 6 months — the same shape the real money markets price (a launch by a date, not a yes-or-no). Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.'
+      : 'Brier is the mean squared error of the predicted probability against the outcome (records a token). Age enters the odds through the survival curve, not as a classifier term: of the protocols that reach an age without a token, what share ever launch one? The category stage is tested as a rate and applied as a rate factor on the global curve; the size stage as a size factor. Odds come as a term structure — ever, 24, 12 and 6 months — the same shape the real money markets price (a launch by a date, not a yes-or-no). Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.';
+    var oddsFormula = DATA.odds_model === 'logistic'
+      ? 'odds = logistic classifier P(records a token | log age, log TVL, category rate, 7-day growth, log chains), fitted by IRLS and tested held-out; '
+      : 'odds = survival complement of the tokenization curve x category rate factor x size factor; ';
     return el('section', { class: 'panel method' },
-      el('h2', { text: 'How the figure is made — radar-3' }),
-      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. Each term below was fitted from this snapshot and kept only when it lowered the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden.' }),
+      el('h2', { text: 'How the figure is made — ' + DATA.model_version }),
+      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. Each term below was fitted from this snapshot and kept only when it lowered the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden. The tables are above the board.' }),
       el('div', { class: 'formula' },
         'value-if-launches = tvl_usd x ', el('b', { text: 'global median ' + DATA.overall_median.toFixed(3) + 'x' }),
         ' x size curve x category factor x age x growth; ',
-        el('b', { text: 'odds' }), ' = survival complement of the tokenization curve x category rate factor x size factor; ',
+        oddsFormula,
         el('b', { text: 'implied' }), ' = value-if-launches x odds (ever); ',
-        el('b', { text: 'net' }), ' = (deposit / tvl) x pool share x implied − fees'
+        el('b', { text: 'net' }), ' = (deposit / tvl) x pool share x implied \u2212 fees \u2212 capital charge'
       ),
-      el('h3', { text: 'Out-of-sample evidence — value terms' }),
-      termTable(DATA.value_terms, 'value'),
-      el('p', { class: 'sub', text: 'Miss is the typical multiplicative miss: median over traded tokens of max(predicted / actual, actual / predicted). The size curve is a log-log fit (market cap grows slower than TVL, slope about 0.5), so a $2.75B protocol is priced at a much lower multiple than a $7M one. The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of incentive-farmed capital that leaves when emissions stop, so it discounts — and on this snapshot it does not move the median miss, so it is not used.' }),
-      el('h3', { text: 'Out-of-sample evidence — odds terms' }),
-      termTable(DATA.odds_terms, 'odds'),
-      el('p', { class: 'sub', text: 'Brier is the mean squared error of the predicted probability against the outcome (records a token). Age enters the odds through the survival curve, not as a classifier term: of the protocols that reach an age without a token, what share ever launch one? The curve: ' + curveText + '. The category stage is tested as a rate and applied as a rate factor on the global curve; the size stage as a size factor. Odds come as a term structure — ever, 24, 12 and 6 months — the same shape the real money markets price (a launch by a date, not a yes-or-no). Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.' }),
+      el('h3', { text: 'What the evidence tables above show' }),
+      el('p', { class: 'sub', text: 'Miss is the typical multiplicative miss: median over traded tokens of max(predicted / actual, actual / predicted). The size curve is a log-log fit (market cap grows slower than TVL, slope about 0.5), so a $2.75B protocol is priced at a much lower multiple than a $7M one. The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of incentive-farmed capital that leaves when emissions stop, so it discounts — and on this snapshot it does not move the median miss, so it is not used. Chain count and years listed were tested the same way and also did not move the miss, so they are not used either.' }),
+      el('p', { class: 'sub', text: oddsNote }),
       el('h3', { text: 'Category multiples — raw vs shrunk' }),
       el('table', { class: 'mult-table' },
         el('thead', null, el('tr', null,
@@ -471,20 +476,56 @@
           el('th', { class: 'num', text: 'Raw median' }), el('th', { class: 'num', text: 'Shrunk multiple' }), el('th', { text: 'Source' }))),
         el('tbody', null, multRows)
       ),
-      el('p', { class: 'sub', text: 'A thin category borrows strength from the market: the shrunk multiple is (n x raw + 8 x global) / (n + 8), clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + ']. Where raw and shrunk disagree, the multiple is uncertain — read the range, not the point. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. Fees use November 2026 published swap costs as planning assumptions, never live quotes: Ethereum $0.13, Arbitrum $0.01, Base $0.002, Solana $0.001, other $0.02 per transaction, ' + m.farm_tx + ' transactions plus a $2 bridge, ' + m.farm_hours + ' hands-on hours over 12 weeks. A FARM verdict needs net ≥ $25 and ≥ $25 an hour.' }),
+      el('p', { class: 'sub', text: 'A thin category borrows strength from the market: the shrunk multiple is (n x raw + 8 x global) / (n + 8), clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + ']. Where raw and shrunk disagree, the multiple is uncertain — read the range, not the point. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. Fees use November 2026 published swap costs as planning assumptions, never live quotes: Ethereum $5, Arbitrum $0.25, Base $0.05, Solana $0.01, other $0.50 per transaction, ' + m.farm_tx + ' transactions plus a $2 bridge, ' + m.farm_hours + ' hands-on hours over 12 weeks. The capital charge is a T-bill at ' + Math.round(m.tbill_rate * 100) + '% a year on the deposit for the hold period (30–60 days by age). A FARM verdict needs net \u2265 $25 and \u2265 $25 an hour.' }),
       el('div', { class: 'note-callout' }, el('b', { text: 'What this snapshot cannot see. ' }), 'No points program, no team or funding, no audits, and no volume. Prediction markets are TVL-thin and volume-heavy, so this model undervalues them by construction — a protocol can be worth farming for its volume while its TVL says otherwise. Treat every implied value as a claim about size and age only.'),
-      el('p', { class: 'fine', text: 'Source: ' + DATA.source + '. The snapshot carries no ranking, no implied value and no airdrop flag; deriving them is this entry’s work. “Records no token” means the snapshot’s record shows no token — a protocol may still have one its record does not carry. Implied value is this entry’s claim about what a token would be worth if the protocol’s record stayed as it is; it does not predict whether or when a token is issued.' })
+      el('p', { class: 'fine', text: 'Source: ' + DATA.source + '. The snapshot carries no ranking, no implied value and no airdrop flag; deriving them is this entry\u2019s work. \u201cRecords no token\u201d means the snapshot\u2019s record shows no token — a protocol may still have one its record does not carry. Implied value is this entry\u2019s claim about what a token would be worth if the protocol\u2019s record stayed as it is; it does not predict whether or when a token is issued.' })
     );
   }
 
   function accountingPanel() {
+    var colors = ['#4ade80', '#38bdf8', '#f59e0b', '#a78bfa', '#f472b6', '#94a3b8', '#34d399', '#f87171'];
+    var bar = el('div', { class: 'acct-bar' }, DATA.accounting.map(function (b, i) {
+      return el('div', { class: 'acct-seg', style: 'width:' + (b.n / DATA.accounting_total * 100).toFixed(1) + '%;background:' + colors[i % colors.length], title: b.label + ' ' + b.n });
+    }));
     var chips = DATA.accounting.map(function (b) {
       return el('span', { class: 'chip' }, b.label + ' ', el('b', { text: String(b.n) }));
     });
-    return el('section', { class: 'panel method' },
+    return el('section', { class: 'panel method acct' },
       el('h2', { text: 'Protocol accounting — all ' + DATA.accounting_total + ' of them' }),
-      el('p', { class: 'sub', text: 'Every protocol in the snapshot sits in exactly one bucket. Nothing is dropped silently: the ranked board is 200 rows, and the rest are accounted for here.' }),
+      el('p', { class: 'sub', text: 'Every protocol in the snapshot sits in exactly one bucket. Nothing is dropped silently: the ranked board is ' + DATA.board_size + ' rows, and the rest are accounted for here.' }),
+      bar,
       el('div', { class: 'top-meta', style: 'justify-content:flex-start' }, chips)
+    );
+  }
+
+  function evidenceStrip() {
+    var range = DATA.range_honesty;
+    var curve = DATA.curve;
+    var curveText = 'The record behind the odds: ' + curve.ends.map(function (end, i) {
+      return 'by ' + (end / 365).toFixed(1) + 'y: ' + Math.round(curve.f[i] * 100) + '%';
+    }).join(' \u00b7 ');
+    var coefLine = DATA.odds_model === 'logistic'
+      ? 'Fitted (logistic odds): ' + DATA.odds_coefficients.map(function (c) { return c.feature + ' ' + (c.beta >= 0 ? '+' : '') + c.beta.toFixed(2); }).join(', ') + '.'
+      : 'Fitted (survival odds): the tokenization curve by age, above.';
+    var rangeRows = [
+      ['inside P25\u2013P75, stated 50%', Math.round(range.p25_p75 * 100) + '%'],
+      ['inside P10\u2013P90, stated 80%', Math.round(range.p10_p90 * 100) + '%'],
+      ['protocols checked', String(range.n)]
+    ].map(function (r) {
+      return el('tr', null, el('td', { text: r[0] }), el('td', { class: 'num', text: r[1] }));
+    });
+    return el('section', { class: 'panel evidence' },
+      el('h2', { text: 'Out-of-sample evidence — the model was tested, not asserted' }),
+      el('p', { class: 'sub', text: 'A term is kept only when it lowers the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden.' }),
+      el('div', { class: 'evidence-grid' },
+        el('div', null, el('h3', { text: 'Value terms' }), termTable(DATA.value_terms, 'value')),
+        el('div', null, el('h3', { text: 'Odds terms' }), termTable(DATA.odds_terms, 'odds')),
+        el('div', null, el('h3', { text: 'Is the printed range honest?' }),
+          el('table', { class: 'mult-table' },
+            el('thead', null, el('tr', null, el('th', { text: 'Check' }), el('th', { class: 'num', text: 'Result' }))),
+            el('tbody', null, rangeRows)))
+      ),
+      el('p', { class: 'sub', text: coefLine + ' ' + curveText })
     );
   }
 
@@ -554,6 +595,8 @@
         el('div', null, el('span', { text: 'Category factor (' + (row.category || 'Other') + ', raw ' + fmtMult(row.category_raw) + ', n=' + row.category_n + ', ' + row.multiple_source + ')' }), el('b', { text: 'x' + catFactor.toFixed(3) + ' → ' + fmtMult(shrunk) })),
         el('div', null, el('span', { text: 'Age multiplier (' + fmtAge(row.age_days) + ' with no token)' }), el('b', { text: 'x' + row.age_multiplier.toFixed(3) })),
         el('div', null, el('span', { text: 'Growth multiplier (7d ' + fmtPct(row.growth_pct) + ')' }), el('b', { text: 'x' + row.growth_multiplier.toFixed(3) })),
+        el('div', null, el('span', { text: 'Chain-count multiplier (' + (row.chains ? row.chains.length : 0) + ' chains, tested, not kept)' }), el('b', { text: 'x' + row.chain_multiplier.toFixed(3) })),
+        el('div', null, el('span', { text: 'Years-listed multiplier (tested, not kept)' }), el('b', { text: 'x' + row.years_multiplier.toFixed(3) })),
         el('div', null, el('span', { text: 'Value if it launches' }), el('b', { text: fmtUsd(row.value_if_launches_usd) })),
         el('div', null, el('span', { text: 'Odds it ever launches' }), el('b', { text: Math.round(row.odds_ever * 100) + '%' })),
         el('div', null, el('span', { text: 'Odds within 6 / 12 / 24 months' }), el('b', { text: Math.round(row.odds_6 * 100) + '% / ' + Math.round(row.odds_12 * 100) + '% / ' + Math.round(row.odds_24 * 100) + '%' })),
@@ -586,7 +629,8 @@
     var gridRows = [0.035, 0.07, 0.14].map(function (share) {
       var cells = [1000, 10000, 30000].map(function (dep) {
         var alloc = (dep / row.tvl_usd) * share * d.implied;
-        var net = alloc - row.fees_usd;
+        var capChg = (dep * DATA.model.tbill_rate * row.hold_days) / 365;
+        var net = alloc - row.fees_usd - capChg;
         var cur = Math.abs(share - state.share) < 0.001 && dep === state.deposit;
         return el('td', { class: 'num' + (cur ? ' pos' : ''), text: fmtNum(net) });
       });
@@ -598,6 +642,7 @@
         el('div', null, el('span', { text: 'Plan size · pool share · horizon' }), el('b', { text: '$' + state.deposit.toLocaleString('en-US') + ' · ' + (state.share * 100).toFixed(1) + '% · ' + (state.horizon === 'ever' ? 'ever' : state.horizon + ' months') })),
         el('div', null, el('span', { text: 'Expected drop' }), el('b', { text: fmtNum(d.allocation) })),
         el('div', null, el('span', { text: 'Fees (' + DATA.model.farm_tx + ' tx + $2 bridge)' }), el('b', { text: fmtNum(row.fees_usd) })),
+        el('div', null, el('span', { text: 'Capital charge (T-bill ' + Math.round(DATA.model.tbill_rate * 100) + '% x ' + row.hold_days + ' days)' }), el('b', { text: fmtNum(d.capitalCharge) })),
         el('div', null, el('span', { text: 'Breaks even if the pool is at least' }), el('b', { text: d.breakeven > 1 ? 'never (over 100%)' : (d.breakeven * 100).toFixed(1) + '%' })),
         el('div', null, el('span', { text: 'P(the farm pays off)' }), el('b', { text: Math.round(d.pPaysOff * 100) + '%' })),
         el('div', { class: 'total' }, el('span', { text: 'Net · ' + d.verdict }), el('b', { text: fmtNum(d.net) + ' · $' + d.netPerHour.toFixed(2) + '/h' }))
@@ -629,12 +674,15 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    if (state.tab === 'pre-token') {
+      shell.appendChild(accountingPanel());
+      shell.appendChild(evidenceStrip());
+    }
     shell.appendChild(scenario());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') {
       shell.appendChild(methodPanel());
-      shell.appendChild(accountingPanel());
       shell.appendChild(integrityPanel());
     }
     app.appendChild(shell);

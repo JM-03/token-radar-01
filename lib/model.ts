@@ -71,6 +71,7 @@ export interface ModelConstants {
   farm_hours: number;
   farm_tx: number;
   bridge_fee_usd: number;
+  tbill_rate: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -90,10 +91,11 @@ export const MODEL: ModelConstants = {
   farm_hours: 2.8,
   farm_tx: 17,
   bridge_fee_usd: 2,
+  tbill_rate: 0.05,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -103,8 +105,8 @@ export const LIVE_ROWS = 24;
 
 /** Chain gas per transaction, in USD: published November 2026 swap costs, planning
  *  assumptions, labelled as such on the dashboard — never a live quote. */
-export const GAS_USD: Record<string, number> = { ethereum: 0.13, arbitrum: 0.01, base: 0.002, solana: 0.001 };
-export const GAS_DEFAULT_USD = 0.02;
+export const GAS_USD: Record<string, number> = { ethereum: 5, arbitrum: 0.25, base: 0.05, solana: 0.01 };
+export const GAS_DEFAULT_USD = 0.5;
 
 /** One category's priced multiple, with how many live-token protocols priced it. */
 export interface CategoryMultiple {
@@ -190,6 +192,8 @@ export interface BoardRow {
   farm_score: number;
   confidence: 'high' | 'medium' | 'low';
   fees_usd: number;
+  capital_charge_usd: number;
+  hold_days: number;
   deposit_usd: number;
   watchlist: boolean;
   model: {
@@ -200,6 +204,8 @@ export interface BoardRow {
     size_multiplier: number;
     age_multiplier: number;
     growth_multiplier: number;
+    chain_multiplier: number;
+    years_multiplier: number;
     growth_pct: number;
     age_days: number | null;
   };
@@ -237,6 +243,8 @@ export interface RadarRow {
   farm_score: number;
   confidence: 'high' | 'medium' | 'low';
   fees_usd: number;
+  capital_charge_usd: number;
+  hold_days: number;
   deposit_usd: number;
   watchlist: boolean;
   category_multiple: number;
@@ -246,6 +254,8 @@ export interface RadarRow {
   size_multiplier: number;
   age_multiplier: number;
   growth_multiplier: number;
+  chain_multiplier: number;
+  years_multiplier: number;
   growth_pct: number;
   note: string | null;
 }
@@ -285,6 +295,9 @@ export interface RadarData {
   peers: CategoryPeers[];
   value_terms: ValueTermTest[];
   odds_terms: OddsTermTest[];
+  odds_classifier_terms: OddsTermTest[];
+  odds_model: 'survival' | 'logistic';
+  odds_coefficients: Array<{ feature: string; beta: number }>;
   range_honesty: { n: number; p25_p75: number; p10_p90: number };
   accounting: AccountingBucket[];
   accounting_total: number;
@@ -501,19 +514,71 @@ function growthMultiplier(change7d: number | null, model: ModelConstants): numbe
   return 1;
 }
 
+/** Multiple regression on log-log: log(mcap) = a + b1*log(TVL) + b2*log(chains+1) +
+ *  b3*log(years+1). Solved by Gaussian elimination on the centered normal equations;
+ *  returns null when the set is too small or the system is singular. Only b2 and b3 are
+ *  used (as the chain-count and years-listed factors); the size slope stays the simple
+ *  log-log fit, so stage 1's number does not move. */
+function fitMultiCurve(rows: SnapshotProtocol[], asOf: string): { b2: number; b3: number } | null {
+  const pts = rows.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.listed_at !== null);
+  if (pts.length < 10) return null;
+  const xs = pts.map((p) => [Math.log(p.tvl_usd), Math.log((p.chains?.length ?? 0) + 1), Math.log(((ageDays(asOf, p.listed_at) ?? 365) / 365) + 1)]);
+  const ys = pts.map((p) => Math.log(p.mcap_usd as number));
+  const n = pts.length;
+  const m = [0, 0, 0];
+  for (let j = 0; j < 3; j++) m[j] = xs.reduce((a, r) => a + r[j]!, 0) / n;
+  const my = ys.reduce((a, v) => a + v, 0) / n;
+  const a: number[][] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+  for (let i = 0; i < n; i++) {
+    const dx = [xs[i]![0] - m[0]!, xs[i]![1] - m[1]!, xs[i]![2] - m[2]!];
+    const dy = ys[i]! - my;
+    for (let r = 0; r < 3; r++) { for (let c = 0; c < 3; c++) a[r]![c] += dx[r]! * dx[c]!; a[r]![3] += dx[r]! * dy; }
+  }
+  for (let col = 0; col < 3; col++) {
+    let piv = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[piv]![col]!)) piv = r;
+    if (Math.abs(a[piv]![col]!) < 1e-12) return null;
+    const tmp = a[col]!; a[col] = a[piv]!; a[piv] = tmp;
+    for (let r = 0; r < 3; r++) {
+      if (r === col) continue;
+      const f = a[r]![col]! / a[col]![col]!;
+      for (let c = col; c < 4; c++) a[r]![c] -= f * a[col]![c]!;
+    }
+  }
+  const b = [a[0]![3]! / a[0]![0]!, a[1]![3]! / a[1]![1]!, a[2]![3]! / a[2]![2]!];
+  if (!b.every(Number.isFinite)) return null;
+  return { b2: b[1]!, b3: b[2]! };
+}
+
+/** The chain-count factor: (chains+1)/2 raised to the fitted partial slope, clamped. */
+function chainFactor(nChains: number, b2: number | null): number {
+  if (b2 === null) return 1;
+  return clamp(Math.pow((nChains + 1) / 2, b2), 0.5, 2);
+}
+
+/** The years-listed factor: (years+1) raised to the fitted partial slope, clamped. */
+function yearsFactor(age: number | null, b3: number | null): number {
+  if (b3 === null) return 1;
+  const y = (age ?? 365) / 365;
+  return clamp(Math.pow(y + 1, b3), 0.5, 2);
+}
+
 /** A value fit: what one set of traded tokens says the multiples are. */
 interface ValueFit {
   global: number;
   table: CategoryMultiple[];
   olsB: number | null;
+  multiB2: number | null;
+  multiB3: number | null;
 }
 
 /** Fit the value model on one set of traded tokens. */
-function fitValue(fitSet: SnapshotProtocol[], model: ModelConstants): ValueFit {
+function fitValue(fitSet: SnapshotProtocol[], model: ModelConstants, asOf: string): ValueFit {
   const snap: Snapshot = { as_of: '', source: '', floor_usd: 1, protocols: fitSet, watchlist: [] };
   const { multiples, fallback } = categoryMultiples(snap, model);
   const ols = fitSizeCurve(fitSet);
-  return { global: fallback, table: multiples, olsB: ols === null ? null : ols.b };
+  const multi = fitMultiCurve(fitSet, asOf);
+  return { global: fallback, table: multiples, olsB: ols === null ? null : ols.b, multiB2: multi === null ? null : multi.b2, multiB3: multi === null ? null : multi.b3 };
 }
 
 /** The size-curve factor: how much a protocol's TVL bends its multiple, from the log-log fit.
@@ -526,10 +591,12 @@ function sizeFactor(tvl: number, b: number | null): number {
 
 /**
  * A traded token's predicted market cap at each cumulative stage of the value model:
- * 0 flat global median, 1 + size curve, 2 + category multiple, 3 + age, 4 + growth.
- * Size comes first: market cap grows slower than TVL (the log-log slope is well below 1),
- * so the size curve removes the scale confound before the category is allowed to speak.
- * Each stage multiplies the last, so a stage's miss is the model WITH that term.
+ * 0 flat global median, 1 + size curve, 2 + category multiple, 3 + age, 4 + growth,
+ * 5 + chain count (log), 6 + years listed (log). Size comes first: market cap grows
+ * slower than TVL (the log-log slope is well below 1), so the size curve removes the
+ * scale confound before the category is allowed to speak. Stages 5-6 use the partial
+ * slopes of a joint log-log fit (TVL, chains, years); each stage multiplies the last,
+ * so a stage's miss is the model WITH that term.
  */
 function predictStages(p: SnapshotProtocol, fit: ValueFit, age: number | null, model: ModelConstants): number[] {
   const { multiple } = multipleFor(p.category, fit.table, fit.global);
@@ -538,7 +605,9 @@ function predictStages(p: SnapshotProtocol, fit: ValueFit, age: number | null, m
   const s2 = s1 * (multiple / fit.global);
   const s3 = s2 * ageMultiplier(age, model);
   const s4 = s3 * growthMultiplier(p.change_7d, model);
-  return [s0, s1, s2, s3, s4];
+  const s5 = s4 * chainFactor(p.chains?.length ?? 0, fit.multiB2);
+  const s6 = s5 * yearsFactor(age, fit.multiB3);
+  return [s0, s1, s2, s3, s4, s5, s6];
 }
 
 /**
@@ -553,18 +622,18 @@ export function testValueTerms(snapshot: Snapshot, model: ModelConstants = MODEL
   const half = Math.floor(dated.length / 2);
   const older = dated.slice(0, half);
   const newer = dated.slice(half);
-  const labels = ['flat global median', '+ size curve, in TVL', '+ category multiple', '+ age, years listed', '+ 7-day TVL growth'];
+  const labels = ['flat global median', '+ size curve, in TVL', '+ category multiple', '+ age, years listed', '+ 7-day TVL growth', '+ chain count, log', '+ years listed, log'];
   // Leave-one-out: each token predicted by a fit that never saw it.
   const looPreds: number[][] = labels.map(() => []);
   const looActual: number[] = [];
   for (const p of traded) {
-    const fit = fitValue(traded.filter((q) => q.slug !== p.slug), model);
+    const fit = fitValue(traded.filter((q) => q.slug !== p.slug), model, snapshot.as_of);
     const preds = predictStages(p, fit, ageDays(snapshot.as_of, p.listed_at), model);
     preds.forEach((v, i) => looPreds[i]!.push(v));
     looActual.push(p.mcap_usd as number);
   }
   // Walk-forward: the older half fits, the newer half tests.
-  const wfFit = fitValue(older, model);
+  const wfFit = fitValue(older, model, snapshot.as_of);
   const wfPreds: number[][] = labels.map(() => []);
   const wfActual: number[] = [];
   for (const p of newer) {
@@ -759,6 +828,143 @@ export function testOddsTerms(snapshot: Snapshot, model: ModelConstants = MODEL)
   return rows;
 }
 
+/**
+ * Logistic odds model: P(records a token | features) for a protocol, fitted by IRLS
+ * (ridge 1e-4, 25 iterations) on one set of protocols. Features come only from the
+ * snapshot's 10 fields: log age in years, log TVL, the shrunk category token rate, the
+ * 7-day TVL change, log chain count. Centering constants come from the fit set, so a
+ * leave-one-out refit never sees the held-out protocol.
+ */
+interface LogisticFit {
+  beta: number[];
+  meanLogAge: number;
+  meanLogTvl: number;
+  meanLogChains: number;
+  global: number;
+  byCategory: Map<string, { launched: number; n: number }>;
+}
+
+function logisticFeatures(p: SnapshotProtocol, fit: LogisticFit, asOf: string, model: ModelConstants): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  const logAge = Math.log(((age ?? model.unknown_age_days) / 365) + 0.5) - fit.meanLogAge;
+  const logTvl = Math.log(Math.max(p.tvl_usd, 1)) - fit.meanLogTvl;
+  const c = fit.byCategory.get(p.category ?? 'Other');
+  const catRate = c === undefined ? fit.global : shrunkRate(c.launched, c.n, fit.global, model.odds_shrink_k);
+  const growth = clamp(finite(p.change_7d, 0), -50, 100) / 50;
+  const logChains = Math.log((p.chains?.length ?? 0) + 1) - fit.meanLogChains;
+  return [1, logAge, logTvl, catRate - fit.global, growth, logChains];
+}
+
+function fitLogistic(set: SnapshotProtocol[], asOf: string, model: ModelConstants, nFeatures: number): LogisticFit {
+  const launched = set.filter((p) => !isPreToken(p)).length;
+  const global = set.length === 0 ? 0.5 : launched / set.length;
+  const byCategory = new Map<string, { launched: number; n: number }>();
+  for (const p of set) {
+    const y = isPreToken(p) ? 0 : 1;
+    const ck = p.category ?? 'Other';
+    const c = byCategory.get(ck) ?? { launched: 0, n: 0 };
+    c.launched += y;
+    c.n += 1;
+    byCategory.set(ck, c);
+  }
+  const ages = set.map((p) => Math.log(((ageDays(asOf, p.listed_at) ?? model.unknown_age_days) / 365) + 0.5));
+  const tvls = set.map((p) => Math.log(Math.max(p.tvl_usd, 1)));
+  const chains = set.map((p) => Math.log((p.chains?.length ?? 0) + 1));
+  const mean = (v: number[]): number => (v.length === 0 ? 0 : v.reduce((a, x) => a + x, 0) / v.length);
+  const base: LogisticFit = { beta: [], meanLogAge: mean(ages), meanLogTvl: mean(tvls), meanLogChains: mean(chains), global, byCategory };
+  const k = Math.min(Math.max(nFeatures, 1), 6);
+  const rows = set.map((p) => ({ x: logisticFeatures(p, base, asOf, model).slice(0, k), y: isPreToken(p) ? 0 : 1 }));
+  const beta = new Array<number>(k).fill(0);
+  beta[0] = Math.log(Math.max(global, 0.01) / Math.max(1 - global, 0.01));
+  const lambda = 1e-4;
+  for (let iter = 0; iter < 25; iter++) {
+    const grad = new Array<number>(k).fill(0);
+    const hess: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+    let maxStep = 0;
+    for (const r of rows) {
+      const z = r.x.reduce((a, v, j) => a + v * beta[j]!, 0);
+      const pr = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+      const w = Math.max(pr * (1 - pr), 1e-6);
+      for (let i = 0; i < k; i++) {
+        grad[i] += (r.y - pr) * r.x[i]!;
+        for (let j = 0; j < k; j++) hess[i]![j] += w * r.x[i]! * r.x[j]!;
+      }
+    }
+    for (let i = 1; i < k; i++) hess[i]![i] += lambda;
+    const step = solveLinear(hess, grad);
+    if (step === null) break;
+    for (let i = 0; i < k; i++) { beta[i] += step[i]!; maxStep = Math.max(maxStep, Math.abs(step[i]!)); }
+    if (maxStep < 1e-8) break;
+  }
+  return { ...base, beta };
+}
+
+/** Solve A x = b by Gaussian elimination with partial pivoting; null when singular. */
+function solveLinear(aIn: number[][], bIn: number[]): number[] | null {
+  const n = bIn.length;
+  const a = aIn.map((r, i) => [...r, bIn[i]!]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[piv]![col]!)) piv = r;
+    if (Math.abs(a[piv]![col]!) < 1e-12) return null;
+    const tmp = a[col]!; a[col] = a[piv]!; a[piv] = tmp;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = a[r]![col]! / a[col]![col]!;
+      for (let c = col; c <= n; c++) a[r]![c] -= f * a[col]![c]!;
+    }
+  }
+  return a.map((r, i) => r[n]! / r[i]!);
+}
+
+function predictLogistic(p: SnapshotProtocol, fit: LogisticFit, asOf: string, model: ModelConstants): number {
+  const x = logisticFeatures(p, fit, asOf, model).slice(0, fit.beta.length);
+  const z = x.reduce((a, v, j) => a + v * fit.beta[j]!, 0);
+  return clamp(1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z)))), 0.02, 0.98);
+}
+
+/**
+ * The logistic odds model's held-out evidence, on the same splits as the classifier
+ * test: leave-one-out over all protocols, walk-forward over dated protocols (older half
+ * fits, newer half tests). A stage is kept only when it lowers BOTH Brier scores.
+ */
+export function testLogisticOdds(snapshot: Snapshot, model: ModelConstants = MODEL): OddsTermTest[] {
+  const all = snapshot.protocols;
+  const dated = all.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at as string) < (b.listed_at as string) ? -1 : 1);
+  const half = Math.floor(dated.length / 2);
+  const older = dated.slice(0, half);
+  const newer = dated.slice(half);
+  const labels = ['base rate of peers', '+ age, years listed', '+ category rate', '+ size, in TVL', '+ 7-day TVL growth', '+ chain count, log'];
+  const looPreds: number[][] = labels.map(() => []);
+  const looActual: number[] = [];
+  for (const p of all) {
+    const rest = all.filter((q) => q.slug !== p.slug);
+    for (let i = 0; i < labels.length; i++) {
+      const fit = fitLogistic(rest, snapshot.as_of, model, i + 1);
+      looPreds[i]!.push(predictLogistic(p, fit, snapshot.as_of, model));
+    }
+    looActual.push(isPreToken(p) ? 0 : 1);
+  }
+  const wfPreds: number[][] = labels.map(() => []);
+  const wfActual: number[] = [];
+  for (let i = 0; i < labels.length; i++) {
+    const fit = fitLogistic(older, snapshot.as_of, model, i + 1);
+    for (const p of newer) wfPreds[i]!.push(predictLogistic(p, fit, snapshot.as_of, model));
+  }
+  for (const p of newer) wfActual.push(isPreToken(p) ? 0 : 1);
+  const rows: OddsTermTest[] = [];
+  let bestLoo = Infinity;
+  let bestWf = Infinity;
+  for (let i = 0; i < labels.length; i++) {
+    const loo = brierOf(looPreds[i]!, looActual);
+    const wf = brierOf(wfPreds[i]!, wfActual);
+    const kept = loo < bestLoo && wf < bestWf;
+    if (kept) { bestLoo = loo; bestWf = wf; }
+    rows.push({ term: labels[i]!, loo_brier: round4(loo), wf_brier: round4(wf), kept });
+  }
+  return rows;
+}
+
 /** Which odds stages the tests kept, as a set of stage indexes (0 is always in). */
 export function keptOddsStages(tests: OddsTermTest[]): Set<number> {
   const kept = new Set<number>([0]);
@@ -917,7 +1123,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, feesUsd: numb
     },
     {
       text: `Exit early if the position's TVL falls 30% from today's $${Math.round(p.tvl_usd / 1_000_000)}M, or if withdrawals pause: a farm that keeps bleeding is not patience, it is a loss.`,
-      cost: 'about $1 of gas to exit',
+      cost: `about $${Math.max(1, Math.round(gasFor(p)))} of gas to exit`,
       time: '10 minutes to exit',
     },
     {
@@ -926,8 +1132,8 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, feesUsd: numb
       time: '5 minutes',
     },
     {
-      text: `Count the whole plan before you start: about $${feesUsd.toFixed(2)} of fees and ${hours} hours of hands-on time over 12 weeks, against the expected drop below. If the net is negative, skip it — the cheapest farm is the one you never start.`,
-      cost: `about $${feesUsd.toFixed(2)} of fees in total`,
+      text: `Count the whole plan before you start: about $${feesUsd.toFixed(2)} of fees and capital charge and ${hours} hours of hands-on time over 12 weeks, against the expected drop below. If the net is negative, skip it — the cheapest farm is the one you never start.`,
+      cost: `about $${feesUsd.toFixed(2)} of fees and capital charge in total`,
       time: `${hours} hours over 12 weeks`,
     },
     {
@@ -966,6 +1172,8 @@ interface Scored {
   rangeP90: number;
   deposit: number;
   fees: number;
+  capitalCharge: number;
+  holdDays: number;
   net: number;
   netPerHour: number;
   verdict: 'FARM' | 'MARGINAL' | 'SKIP';
@@ -979,6 +1187,8 @@ interface Scored {
   sizeMult: number;
   ageMult: number;
   growthMult: number;
+  chainMult: number;
+  yearsMult: number;
   growthPct: number;
 }
 
@@ -989,6 +1199,7 @@ function scoreProtocol(
   valueKept: Set<number>,
   oddsFit: OddsFit,
   oddsKept: Set<number>,
+  logistic: { fit: LogisticFit; stage: number } | null,
   residuals: number[],
   model: ModelConstants,
 ): Scored {
@@ -998,9 +1209,16 @@ function scoreProtocol(
   const catFactor = valueKept.has(2) ? multiple / fit.global : 1;
   const ageMult = valueKept.has(3) ? ageMultiplier(age, model) : 1;
   const growthMult = valueKept.has(4) ? growthMultiplier(p.change_7d, model) : 1;
-  const valueIfLaunches = Math.max(1, Math.round(p.tvl_usd * fit.global * sizeMult * catFactor * ageMult * growthMult));
+  const chainMult = valueKept.has(5) ? chainFactor(p.chains?.length ?? 0, fit.multiB2) : 1;
+  const yearsMult = valueKept.has(6) ? yearsFactor(age, fit.multiB3) : 1;
+  const valueIfLaunches = Math.max(1, Math.round(p.tvl_usd * fit.global * sizeMult * catFactor * ageMult * growthMult * chainMult * yearsMult));
   const f = oddsFactors(p, oddsFit, snapshot.as_of, model);
-  const oddsEver = clamp((oddsKept.has(1) ? f.base * f.catFactor : f.base) * (oddsKept.has(2) ? f.sizeF : 1), 0.02, 0.98);
+  // The board's odds are the winning model: the logistic classifier when it beats the
+  // survival classifier on BOTH held-out Brier scores, else the survival complement.
+  // The term structure (6/12/24 months) always comes from the survival curve.
+  const oddsEver = logistic === null
+    ? clamp((oddsKept.has(1) ? f.base * f.catFactor : f.base) * (oddsKept.has(2) ? f.sizeF : 1), 0.02, 0.98)
+    : predictLogistic(p, logistic.fit, snapshot.as_of, model);
   const curve = oddsFit.globalCurve;
   const odds6 = termOdds(oddsEver, age, 6, curve, model);
   const odds12 = termOdds(oddsEver, age, 12, curve, model);
@@ -1020,15 +1238,17 @@ function scoreProtocol(
   const rangeP90 = Math.max(1, Math.round(implied * rq(0.9)));
   const deposit = capitalFor(p);
   const fees = round4(gasFor(p) * model.farm_tx + model.bridge_fee_usd);
+  const holdDays = holdDaysFor(age);
+  const capitalCharge = round4((deposit * model.tbill_rate * holdDays) / 365);
   const allocation = (deposit / p.tvl_usd) * model.drop_share * implied;
-  const net = round4(allocation - fees);
+  const net = round4(allocation - fees - capitalCharge);
   const netPerHour = round4(net / model.farm_hours);
   const verdict: 'FARM' | 'MARGINAL' | 'SKIP' = net >= 25 && netPerHour >= 25 ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
   const denom = implied * (deposit / p.tvl_usd);
-  const breakeven = denom <= 0 ? 1 : round4(fees / denom);
+  const breakeven = denom <= 0 ? 1 : round4((fees + capitalCharge) / denom);
   // P(the farm pays off): odds times the share of the value model's own residual range
   // above the break-even value — read off the residuals, never invented.
-  const threshold = fees / ((deposit / p.tvl_usd) * model.drop_share);
+  const threshold = (fees + capitalCharge) / ((deposit / p.tvl_usd) * model.drop_share);
   const above = residuals.filter((r) => valueIfLaunches * r > threshold).length;
   const pPaysOff = round4(oddsEver * (residuals.length === 0 ? 0 : above / residuals.length));
   // Confidence from the peers behind the row: how many priced it, and how much they agree.
@@ -1050,6 +1270,8 @@ function scoreProtocol(
     rangeP90,
     deposit,
     fees,
+    capitalCharge,
+    holdDays,
     net,
     netPerHour,
     verdict,
@@ -1063,6 +1285,8 @@ function scoreProtocol(
     sizeMult: round4(sizeMult),
     ageMult: round4(ageMult),
     growthMult: round4(growthMult),
+    chainMult: round4(chainMult),
+    yearsMult: round4(yearsMult),
     growthPct: Math.min(120, Math.max(-60, finite(p.change_7d, 0))),
   };
 }
@@ -1079,6 +1303,7 @@ function farmScore(p: SnapshotProtocol, age: number | null, minLog: number, maxL
 export interface BoardContext {
   valueTests: ValueTermTest[];
   oddsTests: OddsTermTest[];
+  logistic: { fit: LogisticFit; stage: number } | null;
   residuals: number[];
 }
 
@@ -1089,7 +1314,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, ct
   const residuals = ctx?.residuals ?? looResiduals(snapshot, model).residuals;
   const valueKept = keptValueStages(valueTests);
   const oddsKept = keptOddsStages(oddsTests);
-  const fit = fitValue(liveTokens(snapshot), model);
+  const logistic = ctx?.logistic ?? null;
+  const fit = fitValue(liveTokens(snapshot), model, snapshot.as_of);
   const oddsFit = fitOdds(snapshot.protocols, snapshot.as_of);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
@@ -1102,7 +1328,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, ct
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
-  const scored = [...chosen.values()].map((p) => scoreProtocol(p, snapshot, fit, valueKept, oddsFit, oddsKept, residuals, model));
+  const scored = [...chosen.values()].map((p) => scoreProtocol(p, snapshot, fit, valueKept, oddsFit, oddsKept, logistic, residuals, model));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   const logs = scored.map((s) => Math.log(s.p.tvl_usd));
   const minLog = Math.min(...logs);
@@ -1139,6 +1365,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, ct
     farm_score: farmScore(s.p, s.age, minLog, maxLog),
     confidence: s.confidence,
     fees_usd: s.fees,
+    capital_charge_usd: s.capitalCharge,
+    hold_days: s.holdDays,
     deposit_usd: s.deposit,
     watchlist: snapshot.watchlist.includes(s.p.slug),
     model: {
@@ -1149,11 +1377,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, ct
       size_multiplier: s.sizeMult,
       age_multiplier: s.ageMult,
       growth_multiplier: s.growthMult,
+      chain_multiplier: s.chainMult,
+      years_multiplier: s.yearsMult,
       growth_pct: s.growthPct,
       age_days: s.age,
     },
     note: rowNote(s.p),
-    farm_steps: farmSteps(s.p, s.age, s.fees, model.farm_hours).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.fees + s.capitalCharge, model.farm_hours).map(stepText),
   }));
 }
 
@@ -1191,7 +1421,9 @@ function finalPred(p: SnapshotProtocol, fit: ValueFit, kept: Set<number>, age: n
     (kept.has(1) ? sizeFactor(p.tvl_usd, fit.olsB) : 1) *
     (kept.has(2) ? multiple / fit.global : 1) *
     (kept.has(3) ? ageMultiplier(age, model) : 1) *
-    (kept.has(4) ? growthMultiplier(p.change_7d, model) : 1)
+    (kept.has(4) ? growthMultiplier(p.change_7d, model) : 1) *
+    (kept.has(5) ? chainFactor(p.chains?.length ?? 0, fit.multiB2) : 1) *
+    (kept.has(6) ? yearsFactor(age, fit.multiB3) : 1)
   );
 }
 
@@ -1211,6 +1443,7 @@ export function looResiduals(
       const fit = fitValue(
         traded.filter((q) => q.slug !== p.slug),
         model,
+        snapshot.as_of,
       );
       const pred = finalPred(p, fit, kept, ageDays(snapshot.as_of, p.listed_at), model);
       return { actual: p.mcap_usd as number, pred };
@@ -1291,6 +1524,8 @@ export function radarRow(row: BoardRow): RadarRow {
     farm_score: row.farm_score,
     confidence: row.confidence,
     fees_usd: row.fees_usd,
+    capital_charge_usd: row.capital_charge_usd,
+    hold_days: row.hold_days,
     deposit_usd: row.deposit_usd,
     watchlist: row.watchlist,
     category_multiple: row.model.category_multiple,
@@ -1300,6 +1535,8 @@ export function radarRow(row: BoardRow): RadarRow {
     size_multiplier: row.model.size_multiplier,
     age_multiplier: row.model.age_multiplier,
     growth_multiplier: row.model.growth_multiplier,
+    chain_multiplier: row.model.chain_multiplier,
+    years_multiplier: row.model.years_multiplier,
     growth_pct: row.model.growth_pct,
     note: row.note,
   };
@@ -1320,9 +1557,26 @@ function checksumOf(board: BoardRow[]): string {
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const valueTests = testValueTerms(snapshot, model);
-  const oddsTests = testOddsTerms(snapshot, model);
+  const classifierTests = testOddsTerms(snapshot, model);
+  const logisticTests = testLogisticOdds(snapshot, model);
+  // The odds model is decided by the held-out evidence, not by preference: the logistic
+  // wins only when it beats the survival classifier on BOTH Brier scores (LOO and
+  // walk-forward). If they split, the survival curve (the incumbent) stays.
+  const bestOf = (tests: OddsTermTest[]): OddsTermTest => {
+    let last = tests[0]!;
+    for (const t of tests) if (t.kept) last = t;
+    return last;
+  };
+  const cBest = bestOf(classifierTests);
+  const lBest = bestOf(logisticTests);
+  const useLogistic = lBest.loo_brier < cBest.loo_brier && lBest.wf_brier < cBest.wf_brier;
+  const oddsTests = useLogistic ? logisticTests : classifierTests;
+  let bestLogisticStage = 0;
+  logisticTests.forEach((t, i) => { if (t.kept) bestLogisticStage = i; });
+  const logisticFit = useLogistic ? fitLogistic(snapshot.protocols, snapshot.as_of, model, bestLogisticStage + 1) : null;
+  const logistic = logisticFit === null ? null : { fit: logisticFit, stage: bestLogisticStage };
   const loo = looResiduals(snapshot, model);
-  const board = buildBoard(snapshot, model, { valueTests, oddsTests, residuals: loo.residuals });
+  const board = buildBoard(snapshot, model, { valueTests, oddsTests, logistic, residuals: loo.residuals });
   const live = liveRows(snapshot);
   const { multiples, overall, fallback } = categoryMultiples(snapshot, model);
   const peers = categoryPeers(snapshot, model);
@@ -1344,6 +1598,16 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     peers,
     value_terms: valueTests,
     odds_terms: oddsTests,
+    odds_classifier_terms: classifierTests,
+    odds_model: useLogistic ? 'logistic' : 'survival',
+    odds_coefficients: logisticFit === null ? [] : [
+      { feature: 'intercept', beta: round4(logisticFit.beta[0] ?? 0) },
+      { feature: 'log age, years', beta: round4(logisticFit.beta[1] ?? 0) },
+      { feature: 'log TVL', beta: round4(logisticFit.beta[2] ?? 0) },
+      { feature: 'category rate', beta: round4(logisticFit.beta[3] ?? 0) },
+      { feature: '7-day growth', beta: round4(logisticFit.beta[4] ?? 0) },
+      { feature: 'log chain count', beta: round4(logisticFit.beta[5] ?? 0) },
+    ].slice(0, logisticFit.beta.length),
     range_honesty: loo.honesty,
     accounting: acc,
     accounting_total: acc.reduce((s, b) => s + b.n, 0),
