@@ -1,10 +1,11 @@
-// Token Radar, radar-2 entry for token-radar-01 (Node 22, standard library only).
+// Token Radar, radar-3 entry for token-radar-01 (Node 22, standard library only).
 //
-// The program reads the sealed snapshot, scores every pre-token protocol with the radar-2 model in
-// lib/model.ts (a per-category market-cap / TVL multiple priced from the snapshot's own live-token
-// protocols), writes the ranked board to /output/board.json, writes the dashboard's data beside the
-// page as /output/data.js, and copies this repository's dashboard/ and screenshots/ to /output. Last,
-// it writes /output/dossier.json, the summary the judge reads, with the vendored make.fun library.
+// The program reads the sealed snapshot, scores every pre-token protocol with the radar-3 model in
+// lib/model.ts (fitted, held-out-tested value terms; survival-curve launch odds; conformal ranges;
+// costed farm verdicts), writes the ranked board to /output/board.json, writes the dashboard's data
+// beside the page as /output/data.js, and copies this repository's dashboard/ and screenshots/ to
+// /output. Last, it writes /output/dossier.json, the summary the judge reads, with the vendored
+// make.fun library.
 //
 // In the grader the snapshot lives at /input/snapshot.json. Locally, pass --input <snapshot.json|dir>,
 // or keep a copy of the snapshot beside main.ts: the program falls back to ./snapshot.json when
