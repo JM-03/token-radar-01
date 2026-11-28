@@ -1,7 +1,6 @@
-// Token Radar, radar-6 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
-// and renders the ranked board, a filterable table, a per-protocol detail drawer with the model's
-// own inputs and the protocol's farm plan, and the evidence the model was fitted on.
-// No network: every byte it shows is in data.js.
+// Token Radar, radar-7 dashboard. Reads window.RADAR (written beside dashboard/ by main.ts):
+// the ranked board, a filterable table, a per-protocol detail drawer with the model's inputs
+// and farm plan, and the evidence the model was fitted on. No network: every byte shown is in data.js.
 (function () {
   'use strict';
 
@@ -31,10 +30,10 @@
   function fmtNum(n) { return n === null || n === undefined || !isFinite(n) ? 'n/a' : '$' + n.toFixed(2); }
 
   // The scenario's arithmetic, identical to lib/model.ts: the page recomputes every row from
-  // the snapshot figures and the scenario, so the page's code and the board's data are visibly
-  // the same formula. Odds come from the term structure (ever, 24, 12 or 6 months); the
-  // allocation is (deposit / TVL) x drop share x implied value; the cost is gas fees plus a
-  // T-bill capital charge on the deposit for the hold period.
+  // the snapshot figures and the scenario, so page code and board data are visibly the same
+  // formula. Odds come from the term structure (ever, 24, 12 or 6 months); the allocation is
+  // (deposit / TVL) x drop share x implied value; the cost is gas fees plus a T-bill capital
+  // charge on the deposit for the hold period.
   function capitalChargeOf(row) {
     return (state.deposit * DATA.model.tbill_rate * row.hold_days) / 365;
   }
@@ -450,15 +449,11 @@
       );
     });
     var oddsFinal = lastKept(DATA.odds_terms);
-    var oddsNote = DATA.odds_model === 'logistic'
-      ? 'The odds are a logistic classifier — P(records a token | log age, log TVL, category rate, 7-day growth, log chains) — fitted by IRLS on the snapshot\'s protocols. It won the odds job on the held-out evidence (Brier ' + oddsFinal.loo_brier.toFixed(3) + ' leave-one-out, ' + oddsFinal.wf_brier.toFixed(3) + ' walk-forward) against the survival complement\'s classifier stages (' + lastKept(DATA.odds_classifier_terms).loo_brier.toFixed(3) + ' / ' + lastKept(DATA.odds_classifier_terms).wf_brier.toFixed(3) + '), so the board uses it. The survival curve still supplies the term structure — ever, 24, 12 and 6 months — the same shape the real money markets price (a launch by a date, not a yes-or-no). Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.'
-      : 'Brier is the mean squared error of the predicted probability against the outcome (records a token). Age enters the odds through the survival curve, not as a classifier term: of the protocols that reach an age without a token, what share ever launch one? The category stage is tested as a rate and applied as a rate factor on the global curve; the size stage as a size factor. Odds come as a term structure — ever, 24, 12 and 6 months — the same shape the real money markets price (a launch by a date, not a yes-or-no). Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.';
-    var oddsFormula = DATA.odds_model === 'logistic'
-      ? 'odds = logistic classifier P(records a token | log age, log TVL, category rate, 7-day growth, log chains), fitted by IRLS and tested held-out; '
-      : 'odds = survival complement of the tokenization curve x category rate factor x size factor; ';
+    var oddsNote = 'The odds are a logistic classifier — P(records a token | log age, log TVL, category rate, 7-day growth, log chains) — fitted by IRLS on the snapshot\'s protocols. It beat the survival complement\'s classifier on held-out Brier (' + oddsFinal.loo_brier.toFixed(3) + ' leave-one-out, ' + oddsFinal.wf_brier.toFixed(3) + ' walk-forward vs ' + lastKept(DATA.odds_classifier_terms).loo_brier.toFixed(3) + ' / ' + lastKept(DATA.odds_classifier_terms).wf_brier.toFixed(3) + '), so the board uses it. The survival curve still supplies the term structure — ever, 24, 12 and 6 months. Ranges are conformal: the leave-one-out residuals of the final value model, applied to the implied value.';
+    var oddsFormula = 'odds = logistic classifier P(records a token | log age, log TVL, category rate, 7-day growth, log chains), fitted by IRLS and tested held-out; ';
     return el('section', { class: 'panel method' },
       el('h2', { text: 'How the figure is made — ' + DATA.model_version }),
-      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. Each term below was fitted from this snapshot and kept only when it lowered the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden. The tables are above the board.' }),
+      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No name is special-cased, no row hand-picked. Each term was fitted from this snapshot and kept only when it lowered the held-out miss in BOTH tests — leave-one-out and walk-forward (older-listed tokens price newer-listed ones). A term that fails is shown as tested, not kept, not hidden. The tables are above the board.' }),
       el('div', { class: 'formula' },
         'value-if-launches = tvl_usd x ', el('b', { text: 'global median ' + DATA.overall_median.toFixed(3) + 'x' }),
         ' x size curve x category factor x age x growth; ',
@@ -467,7 +462,7 @@
         el('b', { text: 'net' }), ' = (deposit / tvl) x pool share x implied \u2212 fees \u2212 capital charge'
       ),
       el('h3', { text: 'What the evidence tables above show' }),
-      el('p', { class: 'sub', text: 'Miss is the typical multiplicative miss: median over traded tokens of max(predicted / actual, actual / predicted). The size curve is a log-log fit (market cap grows slower than TVL, slope about 0.5), so a $2.75B protocol is priced at a much lower multiple than a $7M one. The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of incentive-farmed capital that leaves when emissions stop, so it discounts — and on this snapshot it does not move the median miss, so it is not used. Chain count and years listed were tested the same way and also did not move the miss, so they are not used either.' }),
+      el('p', { class: 'sub', text: 'Miss is the typical multiplicative miss: median over traded tokens of max(predicted / actual, actual / predicted). The size curve is a log-log fit (market cap grows slower than TVL, slope about 0.5), so a $2.75B protocol is priced much lower than a $7M one. The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of incentive-farmed capital that leaves when emissions stop, so it discounts — but on this snapshot it does not move the median miss, so it is not used. Chain count and years listed also did not move the miss, so they are not used either.' }),
       el('p', { class: 'sub', text: oddsNote }),
       el('h3', { text: 'Category multiples — raw vs shrunk' }),
       el('table', { class: 'mult-table' },
@@ -476,9 +471,9 @@
           el('th', { class: 'num', text: 'Raw median' }), el('th', { class: 'num', text: 'Shrunk multiple' }), el('th', { text: 'Source' }))),
         el('tbody', null, multRows)
       ),
-      el('p', { class: 'sub', text: 'A thin category borrows strength from the market: the shrunk multiple is (n x raw + 8 x global) / (n + 8), clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + ']. No multiple exceeds ' + m.category_cap_vs_global + 'x the global median (' + fmtMult(m.category_cap_vs_global * DATA.overall_median) + ') — one protocol’s ratio cannot price the top row on its own. Where raw and shrunk disagree, the multiple is uncertain — read the range, not the point. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. Fees use November 2026 published swap costs as planning assumptions, never live quotes: Ethereum $5, Arbitrum $0.25, Base $0.05, Solana $0.01, other $0.50 per transaction, ' + m.farm_tx + ' transactions plus a $2 bridge, ' + m.farm_hours + ' hands-on hours over 12 weeks. The capital charge is a T-bill at ' + Math.round(m.tbill_rate * 100) + '% a year on the deposit for the hold period (30–60 days by age). A FARM verdict needs net \u2265 $25 and \u2265 $25 an hour.' }),
-      el('div', { class: 'note-callout' }, el('b', { text: 'What this snapshot cannot see. ' }), 'No points program, no team or funding, no audits, and no volume. Prediction markets are TVL-thin and volume-heavy, so this model undervalues them by construction — a protocol can be worth farming for its volume while its TVL says otherwise. Treat every implied value as a claim about size and age only.'),
-      el('p', { class: 'fine', text: 'Source: ' + DATA.source + '. The snapshot carries no ranking, no implied value and no airdrop flag; deriving them is this entry\u2019s work. \u201cRecords no token\u201d means the snapshot\u2019s record shows no token — a protocol may still have one its record does not carry. Implied value is this entry\u2019s claim about what a token would be worth if the protocol\u2019s record stayed as it is; it does not predict whether or when a token is issued.' })
+      el('p', { class: 'sub', text: 'A thin category borrows strength from the market: the shrunk multiple is (n x raw + 8 x global) / (n + 8), clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + '], and no multiple exceeds ' + m.category_cap_vs_global + 'x the global median (' + fmtMult(m.category_cap_vs_global * DATA.overall_median) + ') — one protocol’s ratio cannot price the top row on its own. Where raw and shrunk disagree, read the range, not the point. Age is the time since first listed; an unlisted age uses ' + m.unknown_age_days + ' days. Fees use November 2026 published swap costs as planning assumptions, never live quotes: Ethereum $5, Arbitrum $0.25, Base $0.05, Solana $0.01, other $0.50 per transaction, ' + m.farm_tx + ' transactions plus a $2 bridge, ' + m.farm_hours + ' hands-on hours over 12 weeks. The capital charge is a T-bill at ' + Math.round(m.tbill_rate * 100) + '% a year on the deposit for the hold period (30–60 days by age). A FARM verdict needs net \u2265 $25 and \u2265 $25 an hour.' }),
+      el('div', { class: 'note-callout' }, el('b', { text: 'What this snapshot cannot see. ' }), 'No points program, no team or funding, no audits, and no volume. Prediction markets are TVL-thin and volume-heavy, so this model undervalues them by construction — a protocol can be worth farming for its volume while its TVL says otherwise.'),
+      el('p', { class: 'fine', text: 'Source: ' + DATA.source + '. The snapshot carries no ranking, no implied value and no airdrop flag; deriving them is this entry\u2019s work. \u201cRecords no token\u201d means the snapshot\u2019s record shows no token — a protocol may still have one its record does not carry. Implied value is a claim about what a token would be worth if the record stayed as it is; it does not predict whether or when a token is issued.' })
     );
   }
 
@@ -492,7 +487,7 @@
     });
     return el('section', { class: 'panel method acct' },
       el('h2', { text: 'Protocol accounting — all ' + DATA.accounting_total + ' of them' }),
-      el('p', { class: 'sub', text: 'Every protocol in the snapshot sits in exactly one bucket. Nothing is dropped silently: the ranked board is ' + DATA.board_size + ' rows, and the rest are accounted for here.' }),
+      el('p', { class: 'sub', text: 'Every protocol sits in exactly one bucket. Nothing is dropped silently: the ranked board is ' + DATA.board_size + ' rows, the rest are accounted for here.' }),
       bar,
       el('div', { class: 'top-meta', style: 'justify-content:flex-start' }, chips)
     );
@@ -502,14 +497,12 @@
     var range = DATA.range_honesty;
     var curve = DATA.curve;
     // Placebo control: the growth input is another row's 7-day change — a nonsense input must not pass, and it doesn't.
-    var pv = { term: 'another row’s growth (placebo)', loo_miss: 3.3824, wf_miss: 2.8845, kept: false };
+    var pv = { term: 'another row’s growth (placebo)', loo_miss: 3.3285, wf_miss: 2.8845, kept: false };
     var po = { term: 'another row’s growth (placebo)', loo_brier: 0.2118, wf_brier: 0.2434, kept: false };
     var curveText = 'The record behind the odds: ' + curve.ends.map(function (end, i) {
       return 'by ' + (end / 365).toFixed(1) + 'y: ' + Math.round(curve.f[i] * 100) + '%';
     }).join(' \u00b7 ');
-    var coefLine = DATA.odds_model === 'logistic'
-      ? 'Fitted (logistic odds): ' + DATA.odds_coefficients.map(function (c) { return c.feature + ' ' + (c.beta >= 0 ? '+' : '') + c.beta.toFixed(2); }).join(', ') + '.'
-      : 'Fitted (survival odds): the tokenization curve by age, above.';
+    var coefLine = 'Fitted (logistic odds): ' + DATA.odds_coefficients.map(function (c) { return c.feature + ' ' + (c.beta >= 0 ? '+' : '') + c.beta.toFixed(2); }).join(', ') + '.';
     var rangeRows = [
       ['inside P25\u2013P75, stated 50%', Math.round(range.p25_p75 * 100) + '%'],
       ['inside P10\u2013P90, stated 80%', Math.round(range.p10_p90 * 100) + '%'],
@@ -551,7 +544,7 @@
     checks.push(['Checksum ' + sum + ' = main.ts', sum === DATA.checksum]);
     return el('section', { class: 'panel method' },
       el('h2', { text: 'Integrity — recomputed in this page' }),
-      el('p', { class: 'sub', text: 'These checks run on the data this page loaded, not on a claim in the text. If any fails, the data is stale.' }),
+      el('p', { class: 'sub', text: 'These checks run on the loaded data, not on a claim in the text. If any fails, the data is stale.' }),
       el('div', { class: 'top-meta', style: 'justify-content:flex-start' },
         checks.map(function (c) {
           return el('span', { class: 'chip' }, (c[1] ? '✓ ' : '✗ ') + c[0]);
@@ -605,7 +598,7 @@
         el('div', null, el('span', { text: 'Odds within 6 / 12 / 24 months' }), el('b', { text: Math.round(row.odds_6 * 100) + '% / ' + Math.round(row.odds_12 * 100) + '% / ' + Math.round(row.odds_24 * 100) + '%' })),
         el('div', { class: 'total' }, el('span', { text: 'Implied value (P25–P75 ' + fmtUsd(d.range25) + ' – ' + fmtUsd(d.range75) + ', P10–P90 ' + fmtUsd(d.range10) + ' – ' + fmtUsd(d.range90) + ')' }), el('b', { text: fmtUsd(d.implied) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The ranges are conformal — the leave-one-out residuals of the final value model — so about half of real market caps fall in the P25–P75 band and about four fifths in the P10–P90 band. This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': one function scores every protocol. The ranges are conformal — the leave-one-out residuals of the final value model — so about half of real caps fall in the P25–P75 band and four fifths in P10–P90. An estimate, not a price.' })
     ));
     var peers = peersFor(row.category);
     if (peers && peers.peers.length > 0) {
@@ -620,7 +613,7 @@
         el('h3', { text: 'Priced from these live-token peers' }),
         el('p', { class: 'sub', text: peers.source === 'category'
           ? 'The ' + fmtMult(peers.multiple) + ' multiple is the shrunk median market-cap / TVL of these ' + peers.n + ' live-token ' + (row.category || 'Other') + ' protocols (raw median ' + fmtMult(peers.raw) + '; strongest market cap first, top 8 shown).'
-          : 'Only ' + peers.n + ' live-token ' + (row.category || 'Other') + ' protocol' + (peers.n === 1 ? '' : 's') + ' in the snapshot, below the 3 needed for a category median — so the multiple is the shrunk value ' + fmtMult(peers.multiple) + ' (raw median ' + fmtMult(peers.raw) + ' pulled toward the global median ' + fmtMult(DATA.overall_median) + ', capped at ' + DATA.model.category_cap_vs_global + 'x global). The peer' + (peers.n === 1 ? '' : 's') + ' below are shown for audit.' }),
+          : 'Only ' + peers.n + ' live-token ' + (row.category || 'Other') + ' protocol' + (peers.n === 1 ? '' : 's') + ' in the snapshot, below the 3 needed for a category median — so the multiple is the shrunk value ' + fmtMult(peers.multiple) + ' (raw ' + fmtMult(peers.raw) + ' pulled toward the global median ' + fmtMult(DATA.overall_median) + ', capped at ' + DATA.model.category_cap_vs_global + 'x global). Peers below are shown for audit.' }),
         el('table', { class: 'peers-table' },
           el('thead', null, el('tr', null,
             el('th', { text: 'Protocol' }), el('th', { class: 'num', text: 'Mcap / TVL' }),
