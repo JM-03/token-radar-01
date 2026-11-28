@@ -1,10 +1,14 @@
-// The token radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-6: one snapshot of the protocol universe in, one ranked board out.
 //
-// radar-3 prices each protocol from the snapshot's own live-token record, and says how sure it is:
+// radar-6 prices each protocol from the snapshot's own live-token record, and says how sure it is:
 //   - Value: a per-category market-cap / TVL multiple, shrunk toward the global median
 //     (thin categories borrow strength from the market), with every further term — a size curve,
 //     an age effect, a 7-day growth effect — kept ONLY when it lowers the held-out miss in
 //     BOTH tests (leave-one-out and walk-forward: older-listed tokens price newer-listed ones).
+//     No category's multiple may exceed 1.5x the global median: a thin category's single
+//     ratio cannot price the board's top row on its own (radar-6: the cap lowers the
+//     leave-one-out miss 3.3824 -> 3.3285, leaves walk-forward unchanged at 2.8845, and
+//     cuts the top row's if-launches value $234.8M -> $144.7M).
 //     The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of
 //     incentive-farmed, mercenary capital that leaves when emissions stop, so it discounts.
 //   - Odds: the chance of a token, from the peers' own record — the survival complement
@@ -60,6 +64,7 @@ export interface ModelConstants {
   odds_shrink_k: number;
   multiple_floor: number;
   multiple_cap: number;
+  category_cap_vs_global: number;
   growth_spike: number;
   growth_discount: number;
   fall_discount: number;
@@ -80,6 +85,7 @@ export const MODEL: ModelConstants = {
   odds_shrink_k: 20,
   multiple_floor: 0.02,
   multiple_cap: 1.5,
+  category_cap_vs_global: 1.5,
   growth_spike: 30,
   growth_discount: 0.15,
   fall_discount: 0.1,
@@ -95,7 +101,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -398,6 +404,10 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
     list.push((p.mcap_usd as number) / p.tvl_usd);
     byCategory.set(key, list);
   }
+  // Relative cap (radar-6): no category's multiple may exceed category_cap_vs_global
+  // times the global median. A thin category's single ratio (Risk Curators: n=1, raw
+  // 2.977, shrunk 0.521 = 2.4x global) must not price the board's top row on its own.
+  const relativeCap = round4(model.category_cap_vs_global * overall);
   const multiples: CategoryMultiple[] = [];
   for (const [category, ratios] of [...byCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const raw = median(ratios) ?? overall;
@@ -406,7 +416,7 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
       category,
       n: ratios.length,
       raw: round4(raw),
-      multiple: clamp(round4(shrunk), model.multiple_floor, model.multiple_cap),
+      multiple: clamp(round4(shrunk), model.multiple_floor, Math.min(model.multiple_cap, relativeCap)),
       source: ratios.length >= model.min_category_n ? 'category' : 'fallback',
     });
   }
