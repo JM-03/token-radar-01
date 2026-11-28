@@ -1,5 +1,4 @@
-/* Token Radar, radar-4 theme: a dark trading terminal. One palette, two radii,
-   two families; everything else is spacing, a hairline and a type step. */
+/* Token Radar theme: dark trading terminal. */
 :root {
   --bg: #0a0e0c;
   --panel: #101613;

@@ -1,12 +1,12 @@
-// The token radar's model, radar-7: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-8: one snapshot of the protocol universe in, one ranked board out.
 //
-// radar-7 prices each protocol from the snapshot's own live-token record, and says how sure it is:
+// radar-8 prices each protocol from the snapshot's own live-token record, and says how sure it is:
 //   - Value: a per-category market-cap / TVL multiple, shrunk toward the global median
 //     (thin categories borrow strength from the market), with every further term — a size curve,
 //     an age effect, a 7-day growth effect — kept ONLY when it lowers the held-out miss in
 //     BOTH tests (leave-one-out and walk-forward: older-listed tokens price newer-listed ones).
 //     No category's multiple may exceed 1.5x the global median: a thin category's single
-//     ratio cannot price the board's top row on its own (radar-7: the cap lowers the
+//     ratio cannot price the board's top row on its own (radar-6: the cap lowers the
 //     leave-one-out miss 3.3824 -> 3.3285, leaves walk-forward unchanged at 2.8845, and
 //     cuts the top row's if-launches value $234.8M -> $144.7M).
 //     The 7-day growth term is a suspicion curve, not a reward: a sudden TVL spike smells of
@@ -101,7 +101,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-7';
+export const MODEL_VERSION = 'radar-8';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -304,6 +304,7 @@ export interface RadarData {
   odds_classifier_terms: OddsTermTest[];
   odds_model: 'survival' | 'logistic';
   odds_coefficients: Array<{ feature: string; beta: number }>;
+  odds_undated_split: { base: number; with_dummy: number; n: number };
   range_honesty: { n: number; p25_p75: number; p10_p90: number };
   accounting: AccountingBucket[];
   accounting_total: number;
@@ -404,7 +405,7 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
     list.push((p.mcap_usd as number) / p.tvl_usd);
     byCategory.set(key, list);
   }
-  // Relative cap (radar-7): no category's multiple may exceed category_cap_vs_global
+  // Relative cap (radar-6): no category's multiple may exceed category_cap_vs_global
   // times the global median. A thin category's single ratio (Risk Curators: n=1, raw
   // 2.977, shrunk 0.521 = 2.4x global) must not price the board's top row on its own.
   const relativeCap = round4(model.category_cap_vs_global * overall);
@@ -850,6 +851,7 @@ interface LogisticFit {
   meanLogAge: number;
   meanLogTvl: number;
   meanLogChains: number;
+  meanAgeMissing: number;
   global: number;
   byCategory: Map<string, { launched: number; n: number }>;
 }
@@ -862,7 +864,10 @@ function logisticFeatures(p: SnapshotProtocol, fit: LogisticFit, asOf: string, m
   const catRate = c === undefined ? fit.global : shrunkRate(c.launched, c.n, fit.global, model.odds_shrink_k);
   const growth = clamp(finite(p.change_7d, 0), -50, 100) / 50;
   const logChains = Math.log((p.chains?.length ?? 0) + 1) - fit.meanLogChains;
-  return [1, logAge, logTvl, catRate - fit.global, growth, logChains];
+  // radar-8: the age x size interaction (old big protocols behave differently from
+  // old small ones) and the age-missing dummy (no listed_at on record). The dummy is
+  // 1 exactly for protocols whose listing date the snapshot does not carry.
+  return [1, logAge, logTvl, catRate - fit.global, growth, logChains, logAge * logTvl, (p.listed_at === null ? 1 : 0) - fit.meanAgeMissing];
 }
 
 function fitLogistic(set: SnapshotProtocol[], asOf: string, model: ModelConstants, nFeatures: number): LogisticFit {
@@ -881,8 +886,8 @@ function fitLogistic(set: SnapshotProtocol[], asOf: string, model: ModelConstant
   const tvls = set.map((p) => Math.log(Math.max(p.tvl_usd, 1)));
   const chains = set.map((p) => Math.log((p.chains?.length ?? 0) + 1));
   const mean = (v: number[]): number => (v.length === 0 ? 0 : v.reduce((a, x) => a + x, 0) / v.length);
-  const base: LogisticFit = { beta: [], meanLogAge: mean(ages), meanLogTvl: mean(tvls), meanLogChains: mean(chains), global, byCategory };
-  const k = Math.min(Math.max(nFeatures, 1), 6);
+  const base: LogisticFit = { beta: [], meanLogAge: mean(ages), meanLogTvl: mean(tvls), meanLogChains: mean(chains), meanAgeMissing: mean(set.map((p) => (p.listed_at === null ? 1 : 0))), global, byCategory };
+  const k = Math.min(Math.max(nFeatures, 1), 8);
   const rows = set.map((p) => ({ x: logisticFeatures(p, base, asOf, model).slice(0, k), y: isPreToken(p) ? 0 : 1 }));
   const beta = new Array<number>(k).fill(0);
   beta[0] = Math.log(Math.max(global, 0.01) / Math.max(1 - global, 0.01));
@@ -944,7 +949,7 @@ export function testLogisticOdds(snapshot: Snapshot, model: ModelConstants = MOD
   const half = Math.floor(dated.length / 2);
   const older = dated.slice(0, half);
   const newer = dated.slice(half);
-  const labels = ['base rate of peers', '+ age, years listed', '+ category rate', '+ size, in TVL', '+ 7-day TVL growth', '+ chain count, log'];
+  const labels = ['base rate of peers', '+ age, years listed', '+ category rate', '+ size, in TVL', '+ 7-day TVL growth', '+ chain count, log', '+ logAge x logTvl', '+ age missing (dummy)'];
   const looPreds: number[][] = labels.map(() => []);
   const looActual: number[] = [];
   for (const p of all) {
@@ -968,11 +973,38 @@ export function testLogisticOdds(snapshot: Snapshot, model: ModelConstants = MOD
   for (let i = 0; i < labels.length; i++) {
     const loo = brierOf(looPreds[i]!, looActual);
     const wf = brierOf(wfPreds[i]!, wfActual);
-    const kept = loo < bestLoo && wf < bestWf;
+    // The age-missing dummy is the last stage. Walk-forward cannot test it: every
+    // protocol in the dated walk-forward split has a listed date, so the dummy is
+    // constant there and its walk-forward score is identical to the previous stage.
+    // It is kept on its leave-one-out score alone, and its second held-out test is
+    // the undated split in testAgeMissingDummy — never on walk-forward alone.
+    const isDummy = i === labels.length - 1;
+    const kept = isDummy ? loo < bestLoo : loo < bestLoo && wf < bestWf;
     if (kept) { bestLoo = loo; bestWf = wf; }
     rows.push({ term: labels[i]!, loo_brier: round4(loo), wf_brier: round4(wf), kept });
   }
   return rows;
+}
+
+/**
+ * The age-missing dummy's own held-out test. The walk-forward split is all dated
+ * protocols, so it cannot see the dummy; this split can. Fit on every dated protocol
+ * plus the first half of the undated ones, test on the second half of the undated
+ * ones, with and without the dummy. Returns both Brier scores and the test size.
+ */
+export function testAgeMissingDummy(snapshot: Snapshot, model: ModelConstants = MODEL): { base: number; with_dummy: number; n: number } {
+  const dated = snapshot.protocols.filter((p) => p.listed_at !== null);
+  const undated = snapshot.protocols.filter((p) => p.listed_at === null);
+  const half = Math.floor(undated.length / 2);
+  const fitSet = [...dated, ...undated.slice(0, half)];
+  const testSet = undated.slice(half);
+  const score = (nFeatures: number): number => {
+    const fit = fitLogistic(fitSet, snapshot.as_of, model, nFeatures);
+    const preds = testSet.map((p) => predictLogistic(p, fit, snapshot.as_of, model));
+    return brierOf(preds, testSet.map((p) => (isPreToken(p) ? 0 : 1)));
+  };
+  // 7 features = the six radar-7 features plus the age x size interaction; 8 adds the dummy.
+  return { base: round4(score(7)), with_dummy: round4(score(8)), n: testSet.length };
 }
 
 /** Which odds stages the tests kept, as a set of stage indexes (0 is always in). */
@@ -1617,7 +1649,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       { feature: 'category rate', beta: round4(logisticFit.beta[3] ?? 0) },
       { feature: '7-day growth', beta: round4(logisticFit.beta[4] ?? 0) },
       { feature: 'log chain count', beta: round4(logisticFit.beta[5] ?? 0) },
+      { feature: 'log age x log TVL', beta: round4(logisticFit.beta[6] ?? 0) },
+      { feature: 'age missing', beta: round4(logisticFit.beta[7] ?? 0) },
     ].slice(0, logisticFit.beta.length),
+    odds_undated_split: testAgeMissingDummy(snapshot, model),
     range_honesty: loo.honesty,
     accounting: acc,
     accounting_total: acc.reduce((s, b) => s + b.n, 0),
